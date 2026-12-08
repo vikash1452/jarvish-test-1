@@ -89,6 +89,9 @@ data class PendingSafetyAction(
 )
 
 data class JarvisSettings(
+    val geminiApiKey: String = "",
+    val geminiModelId: String = "gemini-3.8-flash",
+    val hasCompletedOnboarding: Boolean = false,
     val language: VoiceLanguage = VoiceLanguage.AUTO_HINGLISH,
     val wakeWordEnabled: Boolean = false,
     val ttsEnabled: Boolean = true,
@@ -102,10 +105,28 @@ data class JarvisSettings(
 data class PermissionStatusSnapshot(
     val hasMicrophone: Boolean = false,
     val hasNotifications: Boolean = true,
+    val hasCamera: Boolean = false,
+    val hasCallPhone: Boolean = false,
+    val hasContacts: Boolean = false,
+    val hasBluetooth: Boolean = true,
     val hasAccessibility: Boolean = false,
     val hasOverlay: Boolean = false,
-    val hasWriteSettings: Boolean = false
-)
+    val hasWriteSettings: Boolean = false,
+    val isIgnoringBatteryOptimizations: Boolean = false
+) {
+    val runtimeGrantedCount: Int
+        get() = listOf(
+            hasMicrophone,
+            hasNotifications,
+            hasCamera,
+            hasCallPhone,
+            hasContacts,
+            hasBluetooth
+        ).count { it }
+
+    val allRuntimeGranted: Boolean
+        get() = hasMicrophone && hasNotifications && hasCamera && hasCallPhone && hasContacts && hasBluetooth
+}
 
 enum class JarvisTab(val title: String) {
     CORE("Core"),

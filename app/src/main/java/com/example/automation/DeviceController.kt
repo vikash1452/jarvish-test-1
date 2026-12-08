@@ -84,16 +84,47 @@ class DeviceController(private val context: Context) {
             true
         }
 
+        val hasCamera = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val hasCallPhone = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CALL_PHONE
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val hasContacts = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val hasBluetooth = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.BLUETOOTH_CONNECT
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+
         val hasOverlay = Settings.canDrawOverlays(context)
         val hasWriteSettings = Settings.System.canWrite(context)
         val hasAccessibility = isAccessibilityServiceEnabled()
+        val powerManager = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        val ignoringBattery = powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: false
 
         return PermissionStatusSnapshot(
             hasMicrophone = hasMic,
             hasNotifications = hasNotif,
+            hasCamera = hasCamera,
+            hasCallPhone = hasCallPhone,
+            hasContacts = hasContacts,
+            hasBluetooth = hasBluetooth,
             hasAccessibility = hasAccessibility,
             hasOverlay = hasOverlay,
-            hasWriteSettings = hasWriteSettings
+            hasWriteSettings = hasWriteSettings,
+            isIgnoringBatteryOptimizations = ignoringBattery
         )
     }
 
@@ -421,12 +452,14 @@ class DeviceController(private val context: Context) {
             "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
             "overlay" -> Settings.ACTION_MANAGE_OVERLAY_PERMISSION
             "write_settings" -> Settings.ACTION_MANAGE_WRITE_SETTINGS
+            "battery_optimization" -> Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
             "battery" -> Intent.ACTION_POWER_USAGE_SUMMARY
             else -> Settings.ACTION_SETTINGS
         }
         val intent = Intent(action).apply {
             if (action == Settings.ACTION_MANAGE_OVERLAY_PERMISSION ||
-                action == Settings.ACTION_MANAGE_WRITE_SETTINGS
+                action == Settings.ACTION_MANAGE_WRITE_SETTINGS ||
+                action == Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
             ) {
                 data = Uri.parse("package:${context.packageName}")
             }

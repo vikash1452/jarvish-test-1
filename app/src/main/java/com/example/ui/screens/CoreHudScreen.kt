@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FlashlightOff
 import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.Hearing
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Shield
@@ -98,6 +99,7 @@ fun CoreHudScreen(
     onToggleTorch: () -> Unit,
     onToggleWakeWord: () -> Unit,
     onToggleFloatingOrb: () -> Unit,
+    onOpenApiSetup: () -> Unit,
     onDismissError: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -191,6 +193,14 @@ fun CoreHudScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val hasKey = state.settings.geminiApiKey.isNotBlank()
+                        StatusPill(
+                            label = if (hasKey) "KEY OK" else "ADD KEY",
+                            accentColor = if (hasKey) EmeraldActive else AmberWarning,
+                            icon = Icons.Filled.Key,
+                            onClick = onOpenApiSetup,
+                            testTagValue = "hud_api_key_pill"
+                        )
                         StatusPill(
                             label = state.settings.language.shortCode,
                             accentColor = CobaltSecondary,

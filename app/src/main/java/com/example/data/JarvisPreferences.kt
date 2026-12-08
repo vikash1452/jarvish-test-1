@@ -14,6 +14,9 @@ private val Context.jarvisDataStore by preferencesDataStore(name = "jarvis_setti
 class JarvisPreferences(private val context: Context) {
 
     private object Keys {
+        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
+        val GEMINI_MODEL_ID = stringPreferencesKey("gemini_model_id")
+        val ONBOARDING_DONE = booleanPreferencesKey("has_completed_onboarding")
         val LANGUAGE = stringPreferencesKey("voice_language")
         val WAKE_WORD = booleanPreferencesKey("wake_word_enabled")
         val TTS_ENABLED = booleanPreferencesKey("tts_enabled")
@@ -30,6 +33,9 @@ class JarvisPreferences(private val context: Context) {
             .getOrDefault(VoiceLanguage.AUTO_HINGLISH)
 
         JarvisSettings(
+            geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
+            geminiModelId = prefs[Keys.GEMINI_MODEL_ID] ?: "gemini-3.8-flash",
+            hasCompletedOnboarding = prefs[Keys.ONBOARDING_DONE] ?: false,
             language = language,
             wakeWordEnabled = prefs[Keys.WAKE_WORD] ?: false,
             ttsEnabled = prefs[Keys.TTS_ENABLED] ?: true,
@@ -39,6 +45,18 @@ class JarvisPreferences(private val context: Context) {
             floatingOrbEnabled = prefs[Keys.FLOATING_ORB] ?: false,
             desktopBridgeUrl = prefs[Keys.DESKTOP_BRIDGE_URL] ?: ""
         )
+    }
+
+    suspend fun setGeminiApiKey(apiKey: String) {
+        context.jarvisDataStore.edit { it[Keys.GEMINI_API_KEY] = apiKey.trim() }
+    }
+
+    suspend fun setGeminiModelId(modelId: String) {
+        context.jarvisDataStore.edit { it[Keys.GEMINI_MODEL_ID] = modelId.trim() }
+    }
+
+    suspend fun setOnboardingCompleted(completed: Boolean) {
+        context.jarvisDataStore.edit { it[Keys.ONBOARDING_DONE] = completed }
     }
 
     suspend fun setLanguage(language: VoiceLanguage) {

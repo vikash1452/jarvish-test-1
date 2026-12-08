@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.JarvisAiEngine
+import com.example.ai.MissingApiKeyException
 import com.example.ai.PlannedJarvisAction
 import com.example.automation.ActionResult
 import com.example.automation.DeviceController
@@ -63,7 +64,11 @@ data class JarvisUiState(
     val pendingSafetyAction: PendingSafetyAction? = null,
     val desktopBridgeStatus: String? = null,
     val errorBanner: String? = null,
-    val windowBrightnessOverride: Float? = null
+    val windowBrightnessOverride: Float? = null,
+    val settingsLoaded: Boolean = false,
+    val showSetupWizard: Boolean = false,
+    val isVerifyingApiKey: Boolean = false,
+    val apiKeyValidationMessage: String? = null
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -129,7 +134,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private fun observeFlows() {
         viewModelScope.launch {
             preferences.settingsFlow.collect { settings ->
-                _uiState.update { it.copy(settings = settings) }
+                _uiState.update { state ->
+                    val shouldAutoShowWizard = if (!state.settingsLoaded) {
+                        !settings.hasCompletedOnboarding
+                    } else {
+                        state.showSetupWizard
+                    }
+                    state.copy(
+                        settings = settings,
+                        settingsLoaded = true,
+                        showSetupWizard = shouldAutoShowWizard
+                    )
+                }
                 voiceEngine.updateSettings(
                     language = settings.language,
                     rate = settings.speechRate,
@@ -320,15 +336,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
-            // 2. Gemini AI structured intent planner via Firebase AI Logic
+            // 2. Gemini AI structured intent planner using user's API key
             try {
                 val targetsSummary = activeTargetsList()
                     .take(12)
                     .joinToString(", ") { "#${it.index}:${it.label}" }
 
+                val currentSettings = _uiState.value.settings
                 val plan = aiEngine.planCommand(
+                    apiKey = currentSettings.geminiApiKey,
+                    modelId = currentSettings.geminiModelId,
                     utterance = input,
-                    language = _uiState.value.settings.language,
+                    language = currentSettings.language,
                     numberedTargetsSummary = targetsSummary
                 )
 
@@ -337,13 +356,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     executePlannedAction(input, plan)
                 }
+            } catch (e: MissingApiKeyException) {
+                Log.w(TAG, "Gemini API key missing")
+                handleAiFailure(e.message ?: "Add your Gemini API key in Setup or Settings.")
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI planning timed out", e)
                 handleAiFailure("AI request timed out. Please check your connection and try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Firebase AI Logic command planning failed", e)
+                Log.e(TAG, "Gemini command planning failed", e)
                 handleAiFailure(e.localizedMessage ?: "Failed to reach Gemini AI.")
             }
         }
@@ -352,10 +374,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun runConversationalStream(userMessage: String) {
         try {
             val history = _uiState.value.messages.dropLast(1)
+            val currentSettings = _uiState.value.settings
             val finalReply = aiEngine.streamConversation(
+                apiKey = currentSettings.geminiApiKey,
+                modelId = currentSettings.geminiModelId,
                 userMessage = userMessage,
                 recentMessages = history,
-                language = _uiState.value.settings.language,
+                language = currentSettings.language,
                 onChunk = { accumulated ->
                     _uiState.update {
                         it.copy(
@@ -955,6 +980,51 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openSystemPermissionScreen(section: String) {
         deviceController.openSystemSettings(section)
+    }
+
+    fun verifyAndSaveGeminiKey(apiKey: String, modelId: String) {
+        val cleanKey = apiKey.trim()
+        val cleanModel = modelId.ifBlank { "gemini-3.8-flash" }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isVerifyingApiKey = true, apiKeyValidationMessage = null) }
+            val (ok, msg) = aiEngine.validateApiKey(cleanKey)
+            if (ok) {
+                preferences.setGeminiApiKey(cleanKey)
+                preferences.setGeminiModelId(cleanModel)
+            }
+            _uiState.update {
+                it.copy(
+                    isVerifyingApiKey = false,
+                    apiKeyValidationMessage = msg
+                )
+            }
+        }
+    }
+
+    fun saveGeminiKeyDirectly(apiKey: String, modelId: String) {
+        val cleanKey = apiKey.trim()
+        val cleanModel = modelId.ifBlank { "gemini-3.8-flash" }
+        viewModelScope.launch {
+            preferences.setGeminiApiKey(cleanKey)
+            preferences.setGeminiModelId(cleanModel)
+            _uiState.update {
+                it.copy(
+                    apiKeyValidationMessage = if (cleanKey.isBlank()) "API key cleared." else "API key saved locally on device."
+                )
+            }
+        }
+    }
+
+    fun completeOnboarding() {
+        viewModelScope.launch {
+            preferences.setOnboardingCompleted(true)
+            _uiState.update { it.copy(showSetupWizard = false) }
+        }
+    }
+
+    fun openSetupWizard() {
+        refreshSystemState()
+        _uiState.update { it.copy(showSetupWizard = true, apiKeyValidationMessage = null) }
     }
 
     fun clearConversationHistory() {

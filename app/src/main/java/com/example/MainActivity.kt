@@ -44,12 +44,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.core.configureAppCheck
 import com.example.data.JarvisTab
 import com.example.data.VoiceLanguage
 import com.example.service.JarvisFloatingOrbService
@@ -58,6 +56,7 @@ import com.example.ui.screens.ChatHistoryScreen
 import com.example.ui.screens.ControlsScreen
 import com.example.ui.screens.CoreHudScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.SetupOnboardingScreen
 import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.CyanPrimary
 import com.example.ui.theme.HudTextMuted
@@ -72,9 +71,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // STEP 1: Configure Firebase App Check with launch intent BEFORE UI, ViewModels, or Firebase calls
-        configureAppCheck(this, intent)
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -136,15 +132,37 @@ private fun JarvisAppRoot(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         viewModel.refreshSystemState()
-        if (granted) {
+        if (granted && !state.showSetupWizard) {
             viewModel.toggleListening()
         }
+    }
+
+    val allRuntimePermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshSystemState()
     }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
         viewModel.refreshSystemState()
+    }
+
+    val requestAllRuntimePermissions: () -> Unit = {
+        val perms = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            add(Manifest.permission.CAMERA)
+            add(Manifest.permission.CALL_PHONE)
+            add(Manifest.permission.READ_CONTACTS)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        }.toTypedArray()
+        allRuntimePermissionsLauncher.launch(perms)
     }
 
     val requestVoiceActivation: () -> Unit = {
@@ -162,11 +180,6 @@ private fun JarvisAppRoot(
         viewModel.toggleFloatingOrb(enable)
     }
 
-    // Back press from secondary tabs returns cleanly to Voice Core HUD
-    BackHandler(enabled = state.activeTab != JarvisTab.CORE) {
-        viewModel.selectTab(JarvisTab.CORE)
-    }
-
     // Prominent Safety-First Guardrail Confirmation Modal
     state.pendingSafetyAction?.let { pending ->
         SafetyGuardrailDialog(
@@ -174,6 +187,32 @@ private fun JarvisAppRoot(
             onConfirm = { viewModel.confirmPendingSafetyAction() },
             onCancel = { viewModel.cancelPendingSafetyAction() }
         )
+    }
+
+    if (state.settingsLoaded && state.showSetupWizard) {
+        BackHandler(enabled = state.settings.hasCompletedOnboarding) {
+            viewModel.completeOnboarding()
+        }
+        Scaffold(
+            containerColor = ObsidianDeep,
+            contentWindowInsets = WindowInsets.safeDrawing
+        ) { innerPadding ->
+            SetupOnboardingScreen(
+                state = state,
+                onVerifyAndSaveKey = { key, model -> viewModel.verifyAndSaveGeminiKey(key, model) },
+                onSaveKeyWithoutVerify = { key, model -> viewModel.saveGeminiKeyDirectly(key, model) },
+                onRequestAllRuntimePermissions = requestAllRuntimePermissions,
+                onOpenSystemPermission = { section -> viewModel.openSystemPermissionScreen(section) },
+                onFinishSetup = { viewModel.completeOnboarding() },
+                modifier = Modifier.padding(innerPadding)
+            )
+        }
+        return
+    }
+
+    // Back press from secondary tabs returns cleanly to Voice Core HUD
+    BackHandler(enabled = state.activeTab != JarvisTab.CORE) {
+        viewModel.selectTab(JarvisTab.CORE)
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -222,6 +261,7 @@ private fun JarvisAppRoot(
                             viewModel = viewModel,
                             requestVoiceActivation = requestVoiceActivation,
                             requestMicOnly = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                            requestAllRuntimePermissions = requestAllRuntimePermissions,
                             requestOrbToggle = requestOrbToggle
                         )
                     }
@@ -276,6 +316,7 @@ private fun JarvisAppRoot(
                         viewModel = viewModel,
                         requestVoiceActivation = requestVoiceActivation,
                         requestMicOnly = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                        requestAllRuntimePermissions = requestAllRuntimePermissions,
                         requestOrbToggle = requestOrbToggle
                     )
                 }
@@ -289,6 +330,7 @@ private fun JarvisTabContent(
     viewModel: JarvisViewModel,
     requestVoiceActivation: () -> Unit,
     requestMicOnly: () -> Unit,
+    requestAllRuntimePermissions: () -> Unit,
     requestOrbToggle: (Boolean) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -314,6 +356,7 @@ private fun JarvisTabContent(
                 viewModel.setWakeWordEnabled(next)
             },
             onToggleFloatingOrb = { requestOrbToggle(!state.isFloatingOrbRunning) },
+            onOpenApiSetup = { viewModel.openSetupWizard() },
             onDismissError = { viewModel.dismissError() }
         )
 
@@ -342,7 +385,9 @@ private fun JarvisTabContent(
         JarvisTab.SETTINGS -> SettingsScreen(
             state = state,
             onRequestMicPermission = requestMicOnly,
+            onRequestAllRuntimePermissions = requestAllRuntimePermissions,
             onOpenSystemPermission = { section -> viewModel.openSystemPermissionScreen(section) },
+            onOpenSetupWizard = { viewModel.openSetupWizard() },
             onSelectLanguage = { viewModel.setLanguage(it) },
             onToggleWakeWord = { enabled ->
                 if (enabled && !state.permissions.hasMicrophone) {

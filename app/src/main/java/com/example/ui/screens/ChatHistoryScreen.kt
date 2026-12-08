@@ -119,7 +119,7 @@ fun ChatHistoryScreen(
                     color = CyanPrimary
                 )
                 Text(
-                    text = "Firebase AI Logic · English, Hindi & Hinglish",
+                    text = "Direct Gemini API Key · English, Hindi & Hinglish",
                     style = MaterialTheme.typography.bodySmall,
                     color = HudTextSecondary
                 )

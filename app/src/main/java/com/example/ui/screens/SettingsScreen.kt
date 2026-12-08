@@ -21,9 +21,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Shield
@@ -70,7 +72,9 @@ import com.example.viewmodel.JarvisUiState
 fun SettingsScreen(
     state: JarvisUiState,
     onRequestMicPermission: () -> Unit,
+    onRequestAllRuntimePermissions: () -> Unit,
     onOpenSystemPermission: (String) -> Unit,
+    onOpenSetupWizard: () -> Unit,
     onSelectLanguage: (VoiceLanguage) -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
     onToggleTts: (Boolean) -> Unit,
@@ -115,41 +119,64 @@ fun SettingsScreen(
                 }
             }
 
-            // Firebase AI Logic Engine Status Card
+            // Gemini API Key & Setup Wizard Card
             item {
+                val hasKey = state.settings.geminiApiKey.isNotBlank()
                 HudGlassCard(
                     modifier = Modifier.fillMaxWidth(),
-                    borderColor = EmeraldActive.copy(alpha = 0.55f)
+                    borderColor = (if (hasKey) EmeraldActive else AmberWarning).copy(alpha = 0.55f)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
                             Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
+                                imageVector = Icons.Filled.Key,
                                 contentDescription = null,
-                                tint = EmeraldActive
+                                tint = if (hasKey) EmeraldActive else AmberWarning
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column {
                                 Text(
-                                    text = "Gemini AI Connected",
+                                    text = if (hasKey) "Gemini API Key Active" else "Gemini API Key Required",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "Powered by Firebase AI Logic · No API key needed",
+                                    text = if (hasKey) {
+                                        "Model: ${state.settings.geminiModelId} · Direct API Key"
+                                    } else {
+                                        "Add your Google AI Studio key for Gemini AI replies"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = HudTextSecondary
                                 )
                             }
                         }
                         StatusPill(
-                            label = "ACTIVE",
-                            accentColor = EmeraldActive,
-                            icon = Icons.Filled.CheckCircle
+                            label = if (hasKey) "KEY SET" else "NO KEY",
+                            accentColor = if (hasKey) EmeraldActive else AmberWarning,
+                            icon = if (hasKey) Icons.Filled.CheckCircle else Icons.Filled.AutoAwesome
                         )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = onOpenSetupWizard,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CyanContainer,
+                            contentColor = CyanPrimary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("open_api_setup_wizard_button")
+                    ) {
+                        Text(if (hasKey) "Change Gemini API Key & Startup Setup" else "Enter Gemini API Key & Setup Permissions")
                     }
                 }
             }
@@ -157,10 +184,31 @@ fun SettingsScreen(
             // Permissions & System Services Setup Hub
             item {
                 HudGlassCard(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "PERMISSIONS & AUTOMATION SERVICES",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = CyanPrimary
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "PERMISSIONS & AUTOMATION SERVICES",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = CyanPrimary
+                        )
+                        StatusPill(
+                            label = "${state.permissions.runtimeGrantedCount}/6",
+                            accentColor = if (state.permissions.allRuntimeGranted) EmeraldActive else CobaltSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    PermissionActionRow(
+                        icon = Icons.Filled.Mic,
+                        title = "All Runtime Permissions",
+                        subtitle = "Mic, Notifications, Camera, Phone, Contacts & Bluetooth",
+                        granted = state.permissions.allRuntimeGranted,
+                        actionLabel = if (state.permissions.allRuntimeGranted) "Granted" else "Grant All",
+                        onClick = onRequestAllRuntimePermissions,
+                        tag = "perm_all_runtime_button"
                     )
                     Spacer(modifier = Modifier.height(10.dp))
 
@@ -205,6 +253,17 @@ fun SettingsScreen(
                         actionLabel = if (state.permissions.hasWriteSettings) "Granted" else "Allow",
                         onClick = { onOpenSystemPermission("write_settings") },
                         tag = "perm_write_settings_button"
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    PermissionActionRow(
+                        icon = Icons.Filled.BatteryChargingFull,
+                        title = "Unrestricted Background Battery",
+                        subtitle = "Keeps Wake Word & Floating Orb active reliably",
+                        granted = state.permissions.isIgnoringBatteryOptimizations,
+                        actionLabel = if (state.permissions.isIgnoringBatteryOptimizations) "Allowed" else "Allow",
+                        onClick = { onOpenSystemPermission("battery_optimization") },
+                        tag = "perm_battery_opt_button"
                     )
                 }
             }
