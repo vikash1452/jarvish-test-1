@@ -87,8 +87,8 @@ import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.viewmodel.JarvisUiState
 
 private val availableGeminiModels = listOf(
-    "gemini-3.8-flash" to "3.8 Flash",
-    "gemini-4-hydrogen" to "4 Hydrogen",
+    "gemini-2.5-flash" to "2.5 Flash (Auto)",
+    "gemini-2.0-flash" to "2.0 Flash",
     "gemini-3.5-flash-lite" to "3.5 Lite"
 )
 
@@ -99,7 +99,7 @@ fun SetupOnboardingScreen(
     onSaveKeyWithoutVerify: (String, String) -> Unit,
     onRequestAllRuntimePermissions: () -> Unit,
     onOpenSystemPermission: (String) -> Unit,
-    onFinishSetup: () -> Unit,
+    onFinishSetup: (String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -107,7 +107,7 @@ fun SetupOnboardingScreen(
         mutableStateOf(state.settings.geminiApiKey)
     }
     var selectedModel by rememberSaveable(state.settings.geminiModelId) {
-        mutableStateOf(state.settings.geminiModelId.ifBlank { "gemini-3.8-flash" })
+        mutableStateOf(state.settings.geminiModelId.ifBlank { "gemini-2.5-flash" })
     }
     var showKey by rememberSaveable { mutableStateOf(false) }
 
@@ -470,7 +470,7 @@ fun SetupOnboardingScreen(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = onFinishSetup,
+                        onClick = { onFinishSetup(apiKeyInput, selectedModel) },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = CyanPrimary,
                             contentColor = ObsidianDeep
@@ -486,8 +486,9 @@ fun SetupOnboardingScreen(
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
+                        val hasAnyKey = apiKeyInput.isNotBlank() || state.settings.geminiApiKey.isNotBlank()
                         Text(
-                            text = if (state.settings.geminiApiKey.isNotBlank()) "Launch J.A.R.V.I.S Core" else "Continue to J.A.R.V.I.S Core (Offline Controls)",
+                            text = if (hasAnyKey) "Save & Launch J.A.R.V.I.S Core" else "Continue to J.A.R.V.I.S Core (Offline Controls)",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )

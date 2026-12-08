@@ -15,13 +15,10 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "JarvisAiEngine"
 private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
 data class PlannedJarvisAction(
     val intent: String,
@@ -31,93 +28,73 @@ data class PlannedJarvisAction(
 )
 
 class MissingApiKeyException : IllegalStateException(
-    "Gemini API key not configured. Tap the KEY badge or open Setup to enter your Google AI Studio API key."
+    "Gemini API key abhi save nahi hai. Upar ADD KEY button dabayein aur apni Gemini API key save karein."
 )
 
 /**
- * Direct Gemini Developer API client using the end-user's personal API key.
- * No Firebase required — supports key validation, structured intent planning,
- * real-time SSE streaming chat, automatic fallback, and the optional Desktop LAN bridge.
+ * Direct Gemini REST client supporting personal Google AI Studio keys (`AIza...`).
+ * Automatically discovers and falls back across available Gemini models on the user's key
+ * (`gemini-2.5-flash`, `gemini-2.0-flash`, `gemini-3.5-flash-lite`, `gemini-1.5-flash`, etc.)
+ * and processes command classification + conversational answer in a single fast request.
  */
 class JarvisAiEngine {
 
     private val okHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .build()
     }
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private val intentValues = listOf(
-        "OPEN_APP",
-        "FLASHLIGHT_ON",
-        "FLASHLIGHT_OFF",
-        "VOLUME_UP",
-        "VOLUME_DOWN",
-        "VOLUME_SET",
-        "VOLUME_MUTE",
-        "BRIGHTNESS_SET",
-        "SHOW_NUMBERS",
-        "HIDE_NUMBERS",
-        "TAP_NUMBER",
-        "TAP_TEXT",
-        "SCROLL_DOWN",
-        "SCROLL_UP",
-        "SCROLL_LEFT",
-        "SCROLL_RIGHT",
-        "GO_BACK",
-        "GO_HOME",
-        "RECENTS",
-        "NOTIFICATIONS",
-        "SCREENSHOT",
-        "READ_SCREEN",
-        "SYSTEM_STATS",
-        "TIME_DATE",
-        "SEARCH_WEB",
-        "SEARCH_YOUTUBE",
-        "DRAFT_WHATSAPP",
-        "DRAFT_SMS",
-        "DIAL_NUMBER",
-        "SET_TIMER",
-        "SET_ALARM",
-        "OPEN_SETTINGS",
-        "DESKTOP_COMMAND",
-        "CONVERSATION"
+    private val universalModelCandidates = listOf(
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-1.5-flash"
     )
 
-    private val plannerSystemPrompt = """
-        You are JARVIS, an Android hands-free voice assistant supporting English, Hindi, and Hinglish.
-        Classify the user's utterance into one device automation intent or CONVERSATION.
-        Rules:
-        - Match the user's language (Hindi/Hinglish/English) in the short 'reply'.
-        - Use OPEN_APP for launching apps (e.g., 'YouTube kholo' -> target='YouTube').
-        - Use SHOW_NUMBERS / HIDE_NUMBERS / TAP_NUMBER / TAP_TEXT / SCROLL_DOWN / SCROLL_UP / GO_BACK / GO_HOME / READ_SCREEN for screen control.
-        - Use FLASHLIGHT_ON / FLASHLIGHT_OFF / VOLUME_UP / VOLUME_DOWN / VOLUME_SET / BRIGHTNESS_SET for hardware control.
-        - Use SYSTEM_STATS for battery, storage, RAM, or network status.
-        - Use SEARCH_YOUTUBE or SEARCH_WEB when the user asks to search something.
-        - Use DRAFT_WHATSAPP / DRAFT_SMS / DIAL_NUMBER for communication intents.
-        - Use DESKTOP_COMMAND only if the user explicitly asks to control their PC/Mac/Laptop/Desktop.
-        - Use CONVERSATION for general knowledge, explanations, coding, writing, translation, math, or chat.
-    """.trimIndent()
+    private val unifiedSystemPrompt = """
+        You are JARVIS, an intelligent, fast Android voice assistant supporting English, Hindi, and Hinglish (inspired by h4harshill/jarvis-android).
+        Analyze the user's message and respond ONLY with a valid JSON object containing these exact 4 keys:
+        {
+          "intent": "ONE_OF_ALLOWED_INTENTS",
+          "target": "string",
+          "value": "string",
+          "reply": "string"
+        }
 
-    private val chatSystemPrompt = """
-        You are JARVIS, an intelligent, crisp, helpful Android AI voice assistant (inspired by h4harshill/jarvis-android).
-        - Respond naturally in the same language the user uses: English, Hindi, or Hinglish.
-        - Keep voice-friendly answers concise, clear, and well-structured (2 to 5 sentences unless detailed code or steps are requested).
-        - Avoid markdown clutter when giving short spoken answers.
+        Allowed "intent" values:
+        - "OPEN_APP": when user wants to open an app (e.g., "YouTube kholo" -> target="YouTube")
+        - "FLASHLIGHT_ON" / "FLASHLIGHT_OFF": turn torch on/off
+        - "VOLUME_UP" / "VOLUME_DOWN" / "VOLUME_SET" / "VOLUME_MUTE": adjust volume (put number in "value" for VOLUME_SET)
+        - "BRIGHTNESS_SET": adjust brightness (put 0-100 in "value")
+        - "SHOW_NUMBERS" / "HIDE_NUMBERS" / "TAP_NUMBER" / "TAP_TEXT" / "SCROLL_DOWN" / "SCROLL_UP" / "SCROLL_LEFT" / "SCROLL_RIGHT" / "GO_BACK" / "GO_HOME" / "RECENTS" / "NOTIFICATIONS" / "SCREENSHOT" / "READ_SCREEN": hands-free screen control
+        - "SYSTEM_STATS": battery, storage, RAM, or network status
+        - "TIME_DATE": current time or date
+        - "SEARCH_WEB" / "SEARCH_YOUTUBE": search Google or YouTube (put search query in "target")
+        - "DRAFT_WHATSAPP" / "DRAFT_SMS" / "DIAL_NUMBER": messaging or calling
+        - "SET_TIMER" / "SET_ALARM" / "OPEN_SETTINGS" / "DESKTOP_COMMAND"
+        - "CONVERSATION": for ANY question, chat, greeting, joke, explanation, translation, coding, or general assistant conversation.
+
+        Critical rule for "reply":
+        - Always write a natural, helpful, spoken-friendly response in the user's language (Hindi, Hinglish, or English).
+        - If intent is "CONVERSATION", put your COMPLETE, helpful answer inside "reply" (2 to 5 clear sentences).
+        - If intent is a device action, put a short confirmation in "reply" (e.g., "YouTube khol raha hoon.").
     """.trimIndent()
 
     suspend fun validateApiKey(apiKey: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val trimmed = apiKey.trim()
         if (trimmed.isBlank()) {
-            return@withContext false to "Please enter a valid Gemini API key."
+            return@withContext false to "Please paste a valid Gemini API key."
         }
         try {
             val request = Request.Builder()
-                .url("$GEMINI_BASE_URL?pageSize=5")
+                .url("$GEMINI_BASE_URL?key=$trimmed&pageSize=20")
                 .addHeader("x-goog-api-key", trimmed)
                 .get()
                 .build()
@@ -125,7 +102,7 @@ class JarvisAiEngine {
             okHttpClient.newCall(request).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
-                    true to "API Key verified! Gemini AI is ready."
+                    true to "API Key verified & saved! Gemini AI is ready."
                 } else {
                     val msg = parseGeminiErrorMessage(raw, resp.code)
                     false to msg
@@ -134,105 +111,86 @@ class JarvisAiEngine {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            false to "Verification failed: ${e.localizedMessage ?: "Network error"}"
+            false to "Network error while verifying key: ${e.localizedMessage ?: "Check internet"}"
         }
     }
 
-    suspend fun planCommand(
+    /**
+     * Single-shot fast assistant call: classifies device commands AND answers general conversation
+     * in one round-trip, automatically trying multiple Gemini models if the chosen model is unavailable
+     * on the user's personal API key.
+     */
+    suspend fun processUserTurn(
         apiKey: String,
-        modelId: String,
+        preferredModelId: String,
         utterance: String,
+        recentMessages: List<ChatMessage>,
         language: VoiceLanguage,
         numberedTargetsSummary: String
     ): PlannedJarvisAction {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isBlank()) throw MissingApiKeyException()
 
-        val userPrompt = buildString {
-            append("User preferred language: ").append(language.displayName).append("\n")
-            if (numberedTargetsSummary.isNotBlank()) {
-                append("Visible numbered screen items: ").append(numberedTargetsSummary).append("\n")
+        val candidates = buildList {
+            if (preferredModelId.isNotBlank() && preferredModelId != "auto") {
+                add(preferredModelId.trim())
             }
-            append("User command: ").append(utterance)
-        }
+            addAll(universalModelCandidates)
+        }.distinct()
 
-        val jsonText = executeWithFallback(
-            primaryModel = modelId.ifBlank { "gemini-3.8-flash" },
-            apiKey = trimmedKey
-        ) { targetModel ->
-            val body = buildPlannerRequestJson(userPrompt)
-            callGenerateContent(trimmedKey, targetModel, body)
-        }
-
-        if (jsonText.isBlank()) {
-            throw IllegalStateException("Gemini returned an empty intent plan.")
-        }
-
-        val obj = JSONObject(jsonText)
-        return PlannedJarvisAction(
-            intent = obj.optString("intent", "CONVERSATION"),
-            target = obj.optString("target", ""),
-            value = obj.optString("value", ""),
-            reply = obj.optString("reply", "")
+        val payload = buildUnifiedRequestJson(
+            utterance = utterance,
+            recentMessages = recentMessages,
+            language = language,
+            numberedTargetsSummary = numberedTargetsSummary
         )
-    }
 
-    suspend fun streamConversation(
-        apiKey: String,
-        modelId: String,
-        userMessage: String,
-        recentMessages: List<ChatMessage>,
-        language: VoiceLanguage,
-        onChunk: suspend (accumulatedText: String) -> Unit
-    ): String {
-        val trimmedKey = apiKey.trim()
-        if (trimmedKey.isBlank()) throw MissingApiKeyException()
-
-        val enrichedPrompt = when (language) {
-            VoiceLanguage.HINDI -> "[Reply in natural Hindi] $userMessage"
-            VoiceLanguage.ENGLISH -> "[Reply in concise English] $userMessage"
-            VoiceLanguage.AUTO_HINGLISH -> userMessage
-        }
-
-        val requestPayload = buildChatRequestJson(enrichedPrompt, recentMessages)
-
-        return executeWithFallback(
-            primaryModel = modelId.ifBlank { "gemini-3.8-flash" },
-            apiKey = trimmedKey
-        ) { targetModel ->
-            callStreamGenerateContent(trimmedKey, targetModel, requestPayload, onChunk)
-        }
-    }
-
-    private suspend fun <T> executeWithFallback(
-        primaryModel: String,
-        apiKey: String,
-        block: suspend (model: String) -> T
-    ): T {
-        if (apiKey.isBlank()) throw MissingApiKeyException()
-        return try {
-            block(primaryModel)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: GeminiHttpException) {
+        var lastError: Exception? = null
+        for (model in candidates) {
             currentCoroutineContext().ensureActive()
-            val shouldFallback = primaryModel != FALLBACK_MODEL &&
-                (e.code == 404 || e.code == 429 || e.code == 503 || e.code == 504)
-            if (shouldFallback) {
-                Log.w(TAG, "Primary model $primaryModel failed (${e.code}); failing over to $FALLBACK_MODEL")
-                block(FALLBACK_MODEL)
-            } else {
+            try {
+                val rawText = callGenerateContent(trimmedKey, model, payload)
+                if (rawText.isNotBlank()) {
+                    return parsePlannedAction(rawText)
+                }
+            } catch (e: CancellationException) {
                 throw e
-            }
-        } catch (e: Exception) {
-            if (primaryModel != FALLBACK_MODEL) {
-                currentCoroutineContext().ensureActive()
-                Log.w(TAG, "Primary model $primaryModel hit transient error; falling back to $FALLBACK_MODEL", e)
-                block(FALLBACK_MODEL)
-            } else {
-                throw e
+            } catch (e: GeminiHttpException) {
+                lastError = e
+                Log.w(TAG, "Model $model returned HTTP ${e.code}: ${e.message}")
+                // If API key itself is invalid (401/403 or API_KEY_INVALID), stop immediately and surface it
+                if (e.code == 401 || e.code == 403 || e.message.orEmpty().contains("API key not valid", ignoreCase = true)) {
+                    throw e
+                }
+                // Otherwise (404 model not found, 400 schema unsupported, 429 quota, 503 overload), try next model
+            } catch (e: Exception) {
+                lastError = e
+                Log.w(TAG, "Model $model failed, trying next fallback", e)
             }
         }
+
+        // Final plain-text fallback without JSON mode in case all structured calls failed
+        for (model in candidates.take(3)) {
+            currentCoroutineContext().ensureActive()
+            try {
+                val plainPayload = buildPlainChatPayload(utterance, recentMessages, language)
+                val plainReply = callGenerateContent(trimmedKey, model, plainPayload)
+                if (plainReply.isNotBlank()) {
+                    return PlannedJarvisAction(
+                        intent = "CONVERSATION",
+                        target = "",
+                        value = "",
+                        reply = plainReply.trim()
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+
+        throw lastError ?: IllegalStateException("Could not get a response from Gemini API.")
     }
 
     private suspend fun callGenerateContent(
@@ -241,7 +199,7 @@ class JarvisAiEngine {
         payload: JSONObject
     ): String = withContext(Dispatchers.IO) {
         val req = Request.Builder()
-            .url("$GEMINI_BASE_URL/$modelId:generateContent")
+            .url("$GEMINI_BASE_URL/$modelId:generateContent?key=$apiKey")
             .addHeader("x-goog-api-key", apiKey)
             .addHeader("Content-Type", "application/json")
             .post(payload.toString().toRequestBody(jsonMediaType))
@@ -256,91 +214,72 @@ class JarvisAiEngine {
         }
     }
 
-    private suspend fun callStreamGenerateContent(
-        apiKey: String,
-        modelId: String,
-        payload: JSONObject,
-        onChunk: suspend (String) -> Unit
-    ): String = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url("$GEMINI_BASE_URL/$modelId:streamGenerateContent?alt=sse")
-            .addHeader("x-goog-api-key", apiKey)
-            .addHeader("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .build()
-
-        okHttpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                val errBody = resp.body?.string().orEmpty()
-                throw GeminiHttpException(resp.code, parseGeminiErrorMessage(errBody, resp.code))
-            }
-
-            val bodyStream = resp.body?.byteStream()
-                ?: throw IllegalStateException("Empty response stream from Gemini API.")
-
-            val accumulated = StringBuilder()
-            BufferedReader(InputStreamReader(bodyStream)).use { reader ->
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    currentCoroutineContext().ensureActive()
-                    val trimmed = line.orEmpty().trim()
-                    if (trimmed.startsWith("data:")) {
-                        val jsonPart = trimmed.removePrefix("data:").trim()
-                        if (jsonPart.isNotEmpty() && jsonPart != "[DONE]") {
-                            val chunkText = extractTextFromResponseJson(jsonPart)
-                            if (chunkText.isNotEmpty()) {
-                                accumulated.append(chunkText)
-                                onChunk(accumulated.toString())
-                            }
-                        }
-                    }
-                }
-            }
-            accumulated.toString()
-        }
-    }
-
-    private fun buildPlannerRequestJson(userPrompt: String): JSONObject {
-        val schema = JSONObject().apply {
-            put("type", "OBJECT")
-            put("properties", JSONObject().apply {
-                put("intent", JSONObject().apply {
-                    put("type", "STRING")
-                    put("enum", JSONArray(intentValues))
-                })
-                put("target", JSONObject().apply { put("type", "STRING") })
-                put("value", JSONObject().apply { put("type", "STRING") })
-                put("reply", JSONObject().apply { put("type", "STRING") })
-            })
-            put("required", JSONArray(listOf("intent", "target", "value", "reply")))
-        }
-
-        return JSONObject().apply {
-            put("systemInstruction", JSONObject().apply {
-                put("parts", JSONArray().put(JSONObject().put("text", plannerSystemPrompt)))
-            })
-            put("contents", JSONArray().put(
-                JSONObject().apply {
-                    put("role", "user")
-                    put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
-                }
-            ))
-            put("generationConfig", JSONObject().apply {
-                put("responseMimeType", "application/json")
-                put("responseSchema", schema)
-                put("maxOutputTokens", 2048)
-            })
-        }
-    }
-
-    private fun buildChatRequestJson(
-        userMessage: String,
-        recentMessages: List<ChatMessage>
+    private fun buildUnifiedRequestJson(
+        utterance: String,
+        recentMessages: List<ChatMessage>,
+        language: VoiceLanguage,
+        numberedTargetsSummary: String
     ): JSONObject {
         val contentsArray = JSONArray()
         recentMessages
             .filter { it.sender == MessageSender.USER || it.sender == MessageSender.JARVIS }
-            .takeLast(10)
+            .takeLast(6)
+            .forEach { msg ->
+                val role = if (msg.sender == MessageSender.USER) "user" else "model"
+                val textVal = if (role == "model") {
+                    JSONObject().apply {
+                        put("intent", "CONVERSATION")
+                        put("target", "")
+                        put("value", "")
+                        put("reply", msg.text)
+                    }.toString()
+                } else {
+                    msg.text
+                }
+                contentsArray.put(
+                    JSONObject().apply {
+                        put("role", role)
+                        put("parts", JSONArray().put(JSONObject().put("text", textVal)))
+                    }
+                )
+            }
+
+        val userPrompt = buildString {
+            append("[Preferred language: ").append(language.displayName).append("]\n")
+            if (numberedTargetsSummary.isNotBlank()) {
+                append("[Visible numbered screen items: ").append(numberedTargetsSummary).append("]\n")
+            }
+            append(utterance)
+        }
+
+        contentsArray.put(
+            JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+            }
+        )
+
+        return JSONObject().apply {
+            put("systemInstruction", JSONObject().apply {
+                put("parts", JSONArray().put(JSONObject().put("text", unifiedSystemPrompt)))
+            })
+            put("contents", contentsArray)
+            put("generationConfig", JSONObject().apply {
+                put("responseMimeType", "application/json")
+                put("maxOutputTokens", 1024)
+            })
+        }
+    }
+
+    private fun buildPlainChatPayload(
+        utterance: String,
+        recentMessages: List<ChatMessage>,
+        language: VoiceLanguage
+    ): JSONObject {
+        val contentsArray = JSONArray()
+        recentMessages
+            .filter { it.sender == MessageSender.USER || it.sender == MessageSender.JARVIS }
+            .takeLast(6)
             .forEach { msg ->
                 val role = if (msg.sender == MessageSender.USER) "user" else "model"
                 contentsArray.put(
@@ -350,18 +289,51 @@ class JarvisAiEngine {
                     }
                 )
             }
+
+        val prompt = "You are JARVIS, a helpful voice assistant. Reply concisely in ${language.displayName} (English/Hindi/Hinglish) to: $utterance"
         contentsArray.put(
             JSONObject().apply {
                 put("role", "user")
-                put("parts", JSONArray().put(JSONObject().put("text", userMessage)))
+                put("parts", JSONArray().put(JSONObject().put("text", prompt)))
             }
         )
 
         return JSONObject().apply {
-            put("systemInstruction", JSONObject().apply {
-                put("parts", JSONArray().put(JSONObject().put("text", chatSystemPrompt)))
-            })
             put("contents", contentsArray)
+        }
+    }
+
+    private fun parsePlannedAction(rawText: String): PlannedJarvisAction {
+        val cleaned = rawText
+            .trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+
+        return runCatching {
+            val startIdx = cleaned.indexOf('{')
+            val endIdx = cleaned.lastIndexOf('}')
+            val jsonSlice = if (startIdx >= 0 && endIdx > startIdx) {
+                cleaned.substring(startIdx, endIdx + 1)
+            } else {
+                cleaned
+            }
+            val obj = JSONObject(jsonSlice)
+            PlannedJarvisAction(
+                intent = obj.optString("intent", "CONVERSATION").uppercase(),
+                target = obj.optString("target", ""),
+                value = obj.optString("value", ""),
+                reply = obj.optString("reply", "").ifBlank { cleaned }
+            )
+        }.getOrElse {
+            // If model returned plain text instead of JSON, treat it directly as a conversational reply
+            PlannedJarvisAction(
+                intent = "CONVERSATION",
+                target = "",
+                value = "",
+                reply = cleaned
+            )
         }
     }
 

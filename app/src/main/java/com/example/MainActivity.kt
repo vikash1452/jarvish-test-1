@@ -1,9 +1,11 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -149,6 +151,28 @@ private fun JarvisAppRoot(
         viewModel.refreshSystemState()
     }
 
+    val systemVoiceDialogLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            viewModel.onSystemVoiceDialogResult(spoken)
+        }
+    }
+
+    LaunchedEffect(state.launchSystemVoiceDialog) {
+        if (state.launchSystemVoiceDialog) {
+            viewModel.consumeSystemVoiceDialogRequest()
+            runCatching {
+                systemVoiceDialogLauncher.launch(viewModel.buildSystemVoiceIntent())
+            }
+        }
+    }
+
     val requestAllRuntimePermissions: () -> Unit = {
         val perms = buildList {
             add(Manifest.permission.RECORD_AUDIO)
@@ -203,7 +227,7 @@ private fun JarvisAppRoot(
                 onSaveKeyWithoutVerify = { key, model -> viewModel.saveGeminiKeyDirectly(key, model) },
                 onRequestAllRuntimePermissions = requestAllRuntimePermissions,
                 onOpenSystemPermission = { section -> viewModel.openSystemPermissionScreen(section) },
-                onFinishSetup = { viewModel.completeOnboarding() },
+                onFinishSetup = { key, model -> viewModel.completeOnboarding(key, model) },
                 modifier = Modifier.padding(innerPadding)
             )
         }

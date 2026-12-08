@@ -221,6 +221,42 @@ object LocalCommandParser {
             return PlannedJarvisAction("OPEN_APP", appTarget, "", "")
         }
 
+        // 11. Instant Conversational Greetings & Identity (works even before API key is entered)
+        val cleanGreeting = lower.replace(Regex("[^a-zA-Z0-9\\u0900-\\u097F\\s]"), "").trim()
+        if (cleanGreeting in setOf(
+                "hello", "hi", "hey", "jarvis", "hey jarvis", "hello jarvis", "hi jarvis",
+                "namaste", "namaskar", "ram ram", "suno", "सुनो", "नमस्ते", "हेलो", "हाय"
+            )
+        ) {
+            return PlannedJarvisAction(
+                intent = "LOCAL_GREETING",
+                target = "",
+                value = "",
+                reply = if (isHindiOrHinglish) {
+                    "Namaste! Main JARVIS hoon. Aap mujhse app kholne, flashlight ya volume control karne, screen numbers dikhane, ya koi bhi sawaal poochne ke liye bol sakte hain."
+                } else {
+                    "Hello! JARVIS is online and listening. Ask me anything or command me to open apps, show screen numbers, toggle flashlight, or check battery."
+                }
+            )
+        }
+
+        if (cleanGreeting in setOf(
+                "how are you", "kaise ho", "kaisa hai", "kya haal hai", "kya chal raha hai",
+                "who are you", "tum kaun ho", "aap kaun ho", "तुम कौन हो", "कैसे हो"
+            )
+        ) {
+            return PlannedJarvisAction(
+                intent = "LOCAL_GREETING",
+                target = "",
+                value = "",
+                reply = if (isHindiOrHinglish) {
+                    "Main bilkul theek hoon aur aapke phone ke sabhi systems online hain. Bataiye aaj kya karna hai?"
+                } else {
+                    "All systems are operational. I am JARVIS, your hands-free Android AI voice assistant. How can I help you?"
+                }
+            )
+        }
+
         return null
     }
 

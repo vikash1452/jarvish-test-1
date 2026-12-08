@@ -21,8 +21,8 @@ import java.util.UUID
 private const val TAG = "JarvisVoiceEngine"
 
 /**
- * Manages Android SpeechRecognizer (with continuous wake-word listening for "Hey Jarvis")
- * and multilingual TextToSpeech (English, Hindi, Hinglish).
+ * Manages Android SpeechRecognizer (with partial-transcript capture fallback + system voice dialog fallback)
+ * and multilingual TextToSpeech (with pending speech queue so early replies are always spoken).
  */
 class JarvisVoiceEngine(
     private val context: Context,
@@ -35,6 +35,7 @@ class JarvisVoiceEngine(
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
     private var ttsReady = false
+    private var pendingSpeechText: String? = null
 
     private var currentLanguage: VoiceLanguage = VoiceLanguage.AUTO_HINGLISH
     private var isListeningActive = false
@@ -42,12 +43,16 @@ class JarvisVoiceEngine(
     private var continuousWakeEnabled = false
     private var speechRate = 1.0f
     private var speechPitch = 1.0f
+    private var lastCapturedPartial = ""
 
     private val _rmsLevel = MutableStateFlow(0f)
     val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
 
     private val _partialTranscript = MutableStateFlow("")
     val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
+
+    private val _needsSystemVoiceDialog = MutableStateFlow(false)
+    val needsSystemVoiceDialog: StateFlow<Boolean> = _needsSystemVoiceDialog.asStateFlow()
 
     init {
         initTts()
@@ -82,6 +87,12 @@ class JarvisVoiceEngine(
                     }
                 })
                 applyTtsLocale(VoiceLanguage.AUTO_HINGLISH, "")
+                // Speak any queued reply that arrived before TTS finished initializing
+                val queued = pendingSpeechText
+                pendingSpeechText = null
+                if (!queued.isNullOrBlank()) {
+                    speakNow(queued)
+                }
             } else {
                 Log.w(TAG, "TextToSpeech initialization failed with status $status")
             }
@@ -102,20 +113,37 @@ class JarvisVoiceEngine(
         textToSpeech?.setPitch(pitch)
     }
 
-    fun isSpeechRecognitionAvailable(): Boolean =
-        SpeechRecognizer.isRecognitionAvailable(context)
+    fun clearSystemVoiceDialogRequest() {
+        _needsSystemVoiceDialog.value = false
+    }
+
+    fun buildSystemVoiceRecognizerIntent(): Intent {
+        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLanguage.speechLocaleTag)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to JARVIS (English / Hindi / Hinglish)")
+        }
+    }
 
     fun startListening(wakeStandby: Boolean = false) {
         mainHandler.post {
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                onVoiceError("Speech recognition service is unavailable on this device. You can still type commands below.")
-                return@post
-            }
             stopSpeaking()
             isWakeStandbyMode = wakeStandby
+            lastCapturedPartial = ""
             _partialTranscript.value = ""
 
-            ensureRecognizer()
+            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+                if (!wakeStandby) {
+                    _needsSystemVoiceDialog.value = true
+                }
+                return@post
+            }
+
+            // Re-create SpeechRecognizer cleanly to avoid stuck binder states across OEMs
+            recreateRecognizer()
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(
                     RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -123,10 +151,9 @@ class JarvisVoiceEngine(
                 )
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLanguage.speechLocaleTag)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, currentLanguage.speechLocaleTag)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1300L)
             }
 
             try {
@@ -137,7 +164,9 @@ class JarvisVoiceEngine(
                 Log.e(TAG, "Failed to start SpeechRecognizer", e)
                 isListeningActive = false
                 onListeningStateChanged(false, false)
-                onVoiceError("Could not start microphone listening: ${e.localizedMessage}")
+                if (!wakeStandby) {
+                    _needsSystemVoiceDialog.value = true
+                }
             }
         }
     }
@@ -145,39 +174,59 @@ class JarvisVoiceEngine(
     fun stopListening() {
         mainHandler.post {
             mainHandler.removeCallbacksAndMessages(null)
+            val captured = lastCapturedPartial.trim()
+            val wasWake = isWakeStandbyMode
             isListeningActive = false
             isWakeStandbyMode = false
+            lastCapturedPartial = ""
             _rmsLevel.value = 0f
             _partialTranscript.value = ""
             runCatching { speechRecognizer?.stopListening() }
             runCatching { speechRecognizer?.cancel() }
             onListeningStateChanged(false, false)
+
+            // If user tapped orb to stop while partial speech was already recognized, execute it immediately!
+            if (captured.isNotBlank()) {
+                onTranscriptReady(captured, wasWake)
+            }
         }
     }
 
     fun speak(text: String, enabled: Boolean) {
-        if (!enabled || !ttsReady || text.isBlank()) {
+        if (!enabled || text.isBlank()) {
             if (continuousWakeEnabled && !isListeningActive) {
                 scheduleWakeStandbyRestart(500L)
             }
             return
         }
+        if (!ttsReady) {
+            pendingSpeechText = text
+            return
+        }
+        speakNow(text)
+    }
+
+    private fun speakNow(text: String) {
         mainHandler.post {
             val cleanText = text
                 .replace(Regex("[*#`_]"), "")
                 .replace(Regex("\\s+"), " ")
                 .trim()
-                .take(700)
+                .take(750)
             applyTtsLocale(currentLanguage, cleanText)
             textToSpeech?.setSpeechRate(speechRate)
             textToSpeech?.setPitch(speechPitch)
             val utteranceId = UUID.randomUUID().toString()
-            textToSpeech?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            val params = Bundle().apply {
+                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+            }
+            textToSpeech?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
         }
     }
 
     fun stopSpeaking() {
         mainHandler.post {
+            pendingSpeechText = null
             runCatching { textToSpeech?.stop() }
             onSpeakingStateChanged(false)
         }
@@ -196,34 +245,43 @@ class JarvisVoiceEngine(
         }
     }
 
-    private fun ensureRecognizer() {
-        if (speechRecognizer != null) return
+    private fun recreateRecognizer() {
+        runCatching { speechRecognizer?.destroy() }
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    _rmsLevel.value = 0.15f
+                    _rmsLevel.value = 0.20f
                 }
 
                 override fun onBeginningOfSpeech() {
-                    _rmsLevel.value = 0.35f
+                    _rmsLevel.value = 0.40f
                 }
 
                 override fun onRmsChanged(rmsdB: Float) {
-                    val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.05f, 1f)
+                    val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.08f, 1f)
                     _rmsLevel.value = normalized
                 }
 
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
 
                 override fun onEndOfSpeech() {
-                    _rmsLevel.value = 0.1f
+                    _rmsLevel.value = 0.12f
                 }
 
                 override fun onError(error: Int) {
                     val wasWake = isWakeStandbyMode
+                    val fallbackPartial = lastCapturedPartial.trim()
                     isListeningActive = false
+                    lastCapturedPartial = ""
                     _rmsLevel.value = 0f
+                    _partialTranscript.value = ""
                     onListeningStateChanged(false, false)
+
+                    // Crucial fix: if partial words were already captured before silence/timeout, use them!
+                    if (fallbackPartial.isNotBlank()) {
+                        onTranscriptReady(fallbackPartial, wasWake)
+                        return
+                    }
 
                     val isBenignSilence = error == SpeechRecognizer.ERROR_NO_MATCH ||
                         error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
@@ -236,36 +294,45 @@ class JarvisVoiceEngine(
                     }
 
                     if (!isBenignSilence) {
+                        if (error == SpeechRecognizer.ERROR_CLIENT && !wasWake) {
+                            _needsSystemVoiceDialog.value = true
+                            return
+                        }
                         val msg = when (error) {
-                            SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
+                            SpeechRecognizer.ERROR_AUDIO -> "Audio recording error. Check microphone."
                             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
                                 "Microphone permission required for voice commands."
                             SpeechRecognizer.ERROR_NETWORK,
                             SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                                "Voice recognition network error. Check connectivity or type your command."
-                            SpeechRecognizer.ERROR_CLIENT -> return
-                            else -> "Could not recognize speech (code $error). Try again."
+                                "Voice network error. Check internet or type your command below."
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+                                "Voice recognizer busy. Tap the orb again in a second."
+                            else -> "Could not recognize speech (code $error). Try again or type below."
                         }
                         onVoiceError(msg)
                     } else if (!wasWake) {
-                        onVoiceError("Didn't catch that. Tap the orb and speak again.")
+                        onVoiceError("Didn't hear any speech. Tap the orb and speak clearly.")
                     }
                 }
 
                 override fun onResults(results: Bundle?) {
                     val wasWake = isWakeStandbyMode
+                    val fallbackPartial = lastCapturedPartial.trim()
                     isListeningActive = false
+                    lastCapturedPartial = ""
                     _rmsLevel.value = 0f
+                    _partialTranscript.value = ""
                     onListeningStateChanged(false, false)
 
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val best = matches?.firstOrNull()?.trim().orEmpty()
-                    _partialTranscript.value = ""
+                    val best = matches?.firstOrNull()?.trim().orEmpty().ifBlank { fallbackPartial }
 
                     if (best.isNotBlank()) {
                         onTranscriptReady(best, wasWake)
                     } else if (wasWake && continuousWakeEnabled) {
                         scheduleWakeStandbyRestart(550L)
+                    } else {
+                        onVoiceError("Didn't catch that. Tap the orb and speak again.")
                     }
                 }
 
@@ -276,6 +343,7 @@ class JarvisVoiceEngine(
                         ?.trim()
                         .orEmpty()
                     if (partial.isNotBlank()) {
+                        lastCapturedPartial = partial
                         _partialTranscript.value = partial
                     }
                 }

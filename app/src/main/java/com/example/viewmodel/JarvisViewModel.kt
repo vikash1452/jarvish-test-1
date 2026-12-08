@@ -68,7 +68,8 @@ data class JarvisUiState(
     val settingsLoaded: Boolean = false,
     val showSetupWizard: Boolean = false,
     val isVerifyingApiKey: Boolean = false,
-    val apiKeyValidationMessage: String? = null
+    val apiKeyValidationMessage: String? = null,
+    val launchSystemVoiceDialog: Boolean = false
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -176,6 +177,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             voiceEngine.partialTranscript.collect { partial ->
                 _uiState.update { it.copy(partialTranscript = partial) }
+            }
+        }
+
+        viewModelScope.launch {
+            voiceEngine.needsSystemVoiceDialog.collect { needed ->
+                _uiState.update { it.copy(launchSystemVoiceDialog = needed) }
             }
         }
 
@@ -336,90 +343,54 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
-            // 2. Gemini AI structured intent planner using user's API key
+            // 2. Single-shot Gemini AI command + conversation engine using user's API key
             try {
                 val targetsSummary = activeTargetsList()
                     .take(12)
                     .joinToString(", ") { "#${it.index}:${it.label}" }
 
                 val currentSettings = _uiState.value.settings
-                val plan = aiEngine.planCommand(
+                val history = _uiState.value.messages.dropLast(1)
+                val plan = aiEngine.processUserTurn(
                     apiKey = currentSettings.geminiApiKey,
-                    modelId = currentSettings.geminiModelId,
+                    preferredModelId = currentSettings.geminiModelId,
                     utterance = input,
+                    recentMessages = history,
                     language = currentSettings.language,
                     numberedTargetsSummary = targetsSummary
                 )
 
                 if (plan.intent == "CONVERSATION") {
-                    runConversationalStream(input)
+                    val replyText = plan.reply.ifBlank { "I heard you, how can I help?" }
+                    publishJarvisReply(
+                        text = replyText,
+                        badge = "GEMINI AI",
+                        speak = true
+                    )
+                    dao.insertActionLog(
+                        ActionLogEntity(
+                            command = input,
+                            actionType = "GEMINI_CHAT",
+                            status = "SUCCESS"
+                        )
+                    )
                 } else {
                     executePlannedAction(input, plan)
                 }
             } catch (e: MissingApiKeyException) {
                 Log.w(TAG, "Gemini API key missing")
-                handleAiFailure(e.message ?: "Add your Gemini API key in Setup or Settings.")
+                handleAiFailure(
+                    e.message ?: "Gemini API key abhi save nahi hai. Upar ADD KEY par tap karke apni key daalein."
+                )
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "AI planning timed out", e)
-                handleAiFailure("AI request timed out. Please check your connection and try again.")
+                Log.e(TAG, "AI request timed out", e)
+                handleAiFailure("AI request timed out. Please check your internet connection and try again.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Gemini command planning failed", e)
-                handleAiFailure(e.localizedMessage ?: "Failed to reach Gemini AI.")
+                Log.e(TAG, "Gemini command processing failed", e)
+                handleAiFailure(e.localizedMessage ?: "Failed to reach Gemini AI. Check your API key or internet.")
             }
-        }
-    }
-
-    private suspend fun runConversationalStream(userMessage: String) {
-        try {
-            val history = _uiState.value.messages.dropLast(1)
-            val currentSettings = _uiState.value.settings
-            val finalReply = aiEngine.streamConversation(
-                apiKey = currentSettings.geminiApiKey,
-                modelId = currentSettings.geminiModelId,
-                userMessage = userMessage,
-                recentMessages = history,
-                language = currentSettings.language,
-                onChunk = { accumulated ->
-                    _uiState.update {
-                        it.copy(
-                            streamingReply = accumulated,
-                            lastSpokenReply = accumulated
-                        )
-                    }
-                }
-            )
-
-            _uiState.update { it.copy(streamingReply = null) }
-
-            if (finalReply.isNotBlank()) {
-                publishJarvisReply(
-                    text = finalReply,
-                    badge = "GEMINI AI",
-                    speak = true
-                )
-                dao.insertActionLog(
-                    ActionLogEntity(
-                        command = userMessage,
-                        actionType = "GEMINI_CHAT",
-                        status = "SUCCESS"
-                    )
-                )
-            } else {
-                handleAiFailure("Gemini returned an empty response.")
-            }
-        } catch (e: TimeoutCancellationException) {
-            _uiState.update { it.copy(streamingReply = null) }
-            Log.e(TAG, "Streaming chat timed out", e)
-            handleAiFailure("Response timed out. Please try again.")
-        } catch (e: CancellationException) {
-            _uiState.update { it.copy(streamingReply = null) }
-            throw e
-        } catch (e: Exception) {
-            _uiState.update { it.copy(streamingReply = null) }
-            Log.e(TAG, "Streaming chat failed", e)
-            handleAiFailure(e.localizedMessage ?: "Gemini streaming failed.")
         }
     }
 
@@ -529,8 +500,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 val (ok, msg) = aiEngine.sendDesktopCommand(bridgeUrl, plan.target.ifBlank { rawCommand })
                 ActionResult(ok, msg, if (ok) "DESKTOP" else "BRIDGE ERR")
             }
+            "LOCAL_GREETING" -> {
+                ActionResult(true, plan.reply, "JARVIS")
+            }
             else -> {
-                runConversationalStream(rawCommand)
+                val replyText = plan.reply.ifBlank { "Done." }
+                publishJarvisReply(replyText, "GEMINI AI", speak = true)
                 return
             }
         }
@@ -984,14 +959,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun verifyAndSaveGeminiKey(apiKey: String, modelId: String) {
         val cleanKey = apiKey.trim()
-        val cleanModel = modelId.ifBlank { "gemini-3.8-flash" }
+        val cleanModel = modelId.ifBlank { "gemini-2.5-flash" }
         viewModelScope.launch {
-            _uiState.update { it.copy(isVerifyingApiKey = true, apiKeyValidationMessage = null) }
-            val (ok, msg) = aiEngine.validateApiKey(cleanKey)
-            if (ok) {
+            // Always save the typed key immediately so the user never loses it
+            if (cleanKey.isNotBlank()) {
                 preferences.setGeminiApiKey(cleanKey)
                 preferences.setGeminiModelId(cleanModel)
             }
+            _uiState.update { it.copy(isVerifyingApiKey = true, apiKeyValidationMessage = null) }
+            val (_, msg) = aiEngine.validateApiKey(cleanKey)
             _uiState.update {
                 it.copy(
                     isVerifyingApiKey = false,
@@ -1003,7 +979,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun saveGeminiKeyDirectly(apiKey: String, modelId: String) {
         val cleanKey = apiKey.trim()
-        val cleanModel = modelId.ifBlank { "gemini-3.8-flash" }
+        val cleanModel = modelId.ifBlank { "gemini-2.5-flash" }
         viewModelScope.launch {
             preferences.setGeminiApiKey(cleanKey)
             preferences.setGeminiModelId(cleanModel)
@@ -1015,10 +991,28 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun completeOnboarding() {
+    fun completeOnboarding(pendingKey: String = "", pendingModel: String = "gemini-2.5-flash") {
         viewModelScope.launch {
+            val cleanKey = pendingKey.trim()
+            if (cleanKey.isNotBlank()) {
+                preferences.setGeminiApiKey(cleanKey)
+                preferences.setGeminiModelId(pendingModel.ifBlank { "gemini-2.5-flash" })
+            }
             preferences.setOnboardingCompleted(true)
             _uiState.update { it.copy(showSetupWizard = false) }
+        }
+    }
+
+    fun buildSystemVoiceIntent() = voiceEngine.buildSystemVoiceRecognizerIntent()
+
+    fun consumeSystemVoiceDialogRequest() {
+        voiceEngine.clearSystemVoiceDialogRequest()
+        _uiState.update { it.copy(launchSystemVoiceDialog = false) }
+    }
+
+    fun onSystemVoiceDialogResult(spokenText: String) {
+        if (spokenText.isNotBlank()) {
+            submitCommand(spokenText)
         }
     }
 
@@ -1070,10 +1064,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         dao.insertMessage(
             ChatMessageEntity(
                 sender = MessageSender.SYSTEM.name,
-                text = "AI Error: $message",
-                actionBadge = "ERROR"
+                text = "AI Notice: $message",
+                actionBadge = "NOTICE"
             )
         )
+        // Also speak the notice aloud so the user always gets voice feedback!
+        voiceEngine.speak(message, _uiState.value.settings.ttsEnabled)
     }
 
     override fun onCleared() {
