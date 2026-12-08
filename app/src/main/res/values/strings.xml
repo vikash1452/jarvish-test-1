@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Jarvis</string>
+    <string name="accessibility_service_description">Enables Jarvis hands-free phone control: numbered screen overlays, tap by number, scrolling, reading screen content, and safety guardrails for sensitive actions.</string>
+    <string name="floating_orb_channel_name">Jarvis Floating Orb</string>
+    <string name="floating_orb_channel_description">Keeps the Jarvis floating voice orb ready over other apps for hands-free control.</string>
+    <string name="tab_core">Core</string>
+    <string name="tab_chat">Chat</string>
+    <string name="tab_controls">Control</string>
+    <string name="tab_settings">Settings</string>
+    <string name="hud_subtitle">VOICE-FIRST AI ASSISTANT</string>
+    <string name="hint_type_command">Ask Jarvis or speak in English, Hindi, Hinglish...</string>
+    <string name="safety_guardrail_title">Safety Confirmation Required</string>
+    <string name="safety_confirm">Confirm Action</string>
+    <string name="safety_cancel">Cancel</string>
+</resources>

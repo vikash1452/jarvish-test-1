@@ -1,0 +1,6 @@
+{
+  "name": "Jarvis",
+  "description": "Hands-free AI voice assistant supporting English, Hindi, and Hinglish commands, phone control, accessibility automation, floating orb, safety confirmation guardrails, and Gemini AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
