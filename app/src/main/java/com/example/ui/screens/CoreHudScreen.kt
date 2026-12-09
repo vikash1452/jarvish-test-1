@@ -92,6 +92,8 @@ private data class QuickChipCommand(
 fun CoreHudScreen(
     state: JarvisUiState,
     onVoiceOrbClick: () -> Unit,
+    onToggleGeminiLive: () -> Unit,
+    onSingleCommandMic: () -> Unit,
     onSubmitCommand: (String) -> Unit,
     onCycleLanguage: () -> Unit,
     onToggleTts: () -> Unit,
@@ -276,6 +278,15 @@ fun CoreHudScreen(
                 ) {
                     item {
                         StatusPill(
+                            label = if (state.isGeminiLiveActive) state.geminiLiveState.badgeLabel else "GEMINI LIVE",
+                            accentColor = if (state.isGeminiLiveActive) EmeraldActive else CyanPrimary,
+                            icon = Icons.Filled.Mic,
+                            onClick = onToggleGeminiLive,
+                            testTagValue = "hud_gemini_live_pill"
+                        )
+                    }
+                    item {
+                        StatusPill(
                             label = "${state.telemetry.batteryPercent}%",
                             accentColor = if (state.telemetry.isCharging) EmeraldActive else CobaltSecondary,
                             icon = if (state.telemetry.isCharging) Icons.Filled.BatteryChargingFull else Icons.Filled.BatteryStd
@@ -330,14 +341,80 @@ fun CoreHudScreen(
                 // Live Assistant Status & Transcript
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     StatusPill(
-                        label = state.status.label,
-                        accentColor = statusColor
+                        label = if (state.isGeminiLiveActive) state.geminiLiveState.badgeLabel else state.status.label,
+                        accentColor = if (state.isGeminiLiveActive) EmeraldActive else statusColor
                     )
 
+                    // Prominent GEMINI LIVE (Sidha Baat) Two-Way Voice Call Button + Single Mic Button
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = if (state.isGeminiLiveActive) CrimsonDanger.copy(alpha = 0.22f) else CyanPrimary.copy(alpha = 0.18f),
+                            border = BorderStroke(
+                                width = 1.5.dp,
+                                color = if (state.isGeminiLiveActive) CrimsonDanger else CyanPrimary
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(24.dp))
+                                .clickable { onToggleGeminiLive() }
+                                .testTag("gemini_live_direct_call_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (state.isGeminiLiveActive) Icons.Filled.StopCircle else Icons.Filled.Mic,
+                                    contentDescription = if (state.isGeminiLiveActive) "Stop Gemini Live" else "Start Gemini Live",
+                                    tint = if (state.isGeminiLiveActive) CrimsonDanger else CyanPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = if (state.isGeminiLiveActive) "END GEMINI LIVE CALL" else "GEMINI LIVE (SIDHA BAAT)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (state.isGeminiLiveActive) CrimsonDanger else CyanPrimary
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = ObsidianSurfaceElevated,
+                            border = BorderStroke(1.dp, ObsidianBorder),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(24.dp))
+                                .clickable { onSingleCommandMic() }
+                                .testTag("single_command_mic_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Mic,
+                                    contentDescription = "Single command voice",
+                                    tint = HudTextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "1-TAP MIC",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = HudTextSecondary
+                                )
+                            }
+                        }
+                    }
+
                     val liveSubtext = when {
+                        state.isGeminiLiveActive -> "Gemini Live 2-Way Call Active — bina button dabaye sidha lagatar baat karein!"
                         state.partialTranscript.isNotBlank() -> "\"${state.partialTranscript}\""
                         state.status == AssistantStatus.LISTENING -> "Speak now in English, Hindi, or Hinglish..."
                         state.status == AssistantStatus.WAKE_STANDBY -> "Say \"Hey Jarvis\" followed by any command"
@@ -346,7 +423,7 @@ fun CoreHudScreen(
                     Text(
                         text = liveSubtext,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (state.partialTranscript.isNotBlank()) CyanPrimary else HudTextSecondary,
+                        color = if (state.isGeminiLiveActive) EmeraldActive else if (state.partialTranscript.isNotBlank()) CyanPrimary else HudTextSecondary,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.padding(horizontal = 12.dp)
                     )

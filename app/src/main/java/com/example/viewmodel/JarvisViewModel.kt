@@ -4,7 +4,10 @@ import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.GeminiLiveEngine
+import com.example.ai.GeminiLiveState
 import com.example.ai.JarvisAiEngine
+import com.example.ai.LiveToolRequest
 import com.example.ai.MissingApiKeyException
 import com.example.ai.PlannedJarvisAction
 import com.example.automation.ActionResult
@@ -45,9 +48,11 @@ private const val TAG = "JarvisViewModel"
 data class JarvisUiState(
     val activeTab: JarvisTab = JarvisTab.CORE,
     val status: AssistantStatus = AssistantStatus.IDLE,
+    val geminiLiveState: GeminiLiveState = GeminiLiveState.DISCONNECTED,
+    val isGeminiLiveActive: Boolean = false,
     val rmsLevel: Float = 0f,
     val partialTranscript: String = "",
-    val lastSpokenReply: String = "System online. Tap the arc core or say \"Hey Jarvis\" in English, Hindi, or Hinglish.",
+    val lastSpokenReply: String = "System online. Tap GEMINI LIVE or the Arc Orb to talk directly in English, Hindi, or Hinglish.",
     val messages: List<ChatMessage> = emptyList(),
     val streamingReply: String? = null,
     val actionLogs: List<ActionLogEntity> = emptyList(),
@@ -94,12 +99,50 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(JarvisUiState())
     val uiState: StateFlow<JarvisUiState> = _uiState.asStateFlow()
 
+    private val geminiLiveEngine = GeminiLiveEngine(
+        onToolCall = { req ->
+            executeLiveToolRequest(req)
+        },
+        onLiveTextUpdate = { liveText ->
+            _uiState.update { it.copy(lastSpokenReply = liveText) }
+        },
+        onConversationTurnLogged = { userText, jarvisText, badge ->
+            viewModelScope.launch {
+                if (!userText.isNullOrBlank()) {
+                    dao.insertMessage(
+                        ChatMessageEntity(
+                            sender = MessageSender.USER.name,
+                            text = userText,
+                            actionBadge = "LIVE MIC"
+                        )
+                    )
+                }
+                dao.insertMessage(
+                    ChatMessageEntity(
+                        sender = MessageSender.JARVIS.name,
+                        text = jarvisText,
+                        actionBadge = badge ?: "GEMINI LIVE"
+                    )
+                )
+            }
+        },
+        onError = { errorMsg ->
+            _uiState.update {
+                it.copy(
+                    errorBanner = errorMsg,
+                    lastSpokenReply = errorMsg
+                )
+            }
+        }
+    )
+
     private val voiceEngine = JarvisVoiceEngine(
         context = appContext,
         onTranscriptReady = { text, fromWakeStandby ->
             handleVoiceTranscript(text, fromWakeStandby)
         },
         onListeningStateChanged = { isListening, isWakeStandby ->
+            if (geminiLiveEngine.isRunning) return@JarvisVoiceEngine
             _uiState.update { state ->
                 val nextStatus = when {
                     state.pendingSafetyAction != null -> AssistantStatus.AWAITING_SAFETY
@@ -115,6 +158,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(errorBanner = message) }
         },
         onSpeakingStateChanged = { speaking ->
+            if (geminiLiveEngine.isRunning) return@JarvisVoiceEngine
             _uiState.update { state ->
                 val nextStatus = when {
                     state.pendingSafetyAction != null -> AssistantStatus.AWAITING_SAFETY
@@ -170,7 +214,35 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             voiceEngine.rmsLevel.collect { rms ->
-                _uiState.update { it.copy(rmsLevel = rms) }
+                if (!geminiLiveEngine.isRunning) {
+                    _uiState.update { it.copy(rmsLevel = rms) }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            geminiLiveEngine.liveState.collect { liveState ->
+                _uiState.update { state ->
+                    val mappedStatus = when (liveState) {
+                        GeminiLiveState.DISCONNECTED -> if (state.settings.wakeWordEnabled) AssistantStatus.WAKE_STANDBY else AssistantStatus.IDLE
+                        GeminiLiveState.CONNECTING -> AssistantStatus.THINKING
+                        GeminiLiveState.LISTENING -> AssistantStatus.LISTENING
+                        GeminiLiveState.SPEAKING -> AssistantStatus.SPEAKING
+                    }
+                    state.copy(
+                        geminiLiveState = liveState,
+                        isGeminiLiveActive = liveState != GeminiLiveState.DISCONNECTED,
+                        status = if (state.pendingSafetyAction != null) AssistantStatus.AWAITING_SAFETY else mappedStatus
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            geminiLiveEngine.liveRms.collect { rms ->
+                if (geminiLiveEngine.isRunning) {
+                    _uiState.update { it.copy(rmsLevel = rms) }
+                }
             }
         }
 
@@ -240,7 +312,62 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(errorBanner = null) }
     }
 
+    fun toggleGeminiLive() {
+        if (geminiLiveEngine.isRunning) {
+            geminiLiveEngine.stopSession(silent = false)
+            return
+        }
+
+        val apiKey = _uiState.value.settings.geminiApiKey.trim()
+        if (apiKey.isBlank()) {
+            val msg = "Gemini Live se sidha baat karne ke liye pehle apni Gemini API Key save karein."
+            _uiState.update {
+                it.copy(
+                    errorBanner = msg,
+                    lastSpokenReply = msg
+                )
+            }
+            voiceEngine.speak(msg, _uiState.value.settings.ttsEnabled)
+            return
+        }
+
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+        _uiState.update {
+            it.copy(
+                errorBanner = null,
+                lastSpokenReply = "Connecting to Gemini Live two-way voice stream..."
+            )
+        }
+
+        val targetsSummary = activeTargetsList()
+            .take(12)
+            .joinToString(", ") { "#${it.index}:${it.label}" }
+
+        geminiLiveEngine.startSession(
+            apiKey = apiKey,
+            language = _uiState.value.settings.language,
+            targetsSummary = targetsSummary
+        )
+    }
+
     fun toggleListening() {
+        if (geminiLiveEngine.isRunning) {
+            geminiLiveEngine.stopSession(silent = false)
+            return
+        }
+        // When API key is present, tapping the main Orb launches Gemini Live direct conversation
+        if (_uiState.value.settings.geminiApiKey.isNotBlank()) {
+            toggleGeminiLive()
+            return
+        }
+        toggleSingleCommandVoice()
+    }
+
+    fun toggleSingleCommandVoice() {
+        if (geminiLiveEngine.isRunning) {
+            geminiLiveEngine.stopSession(silent = true)
+        }
         val current = _uiState.value.status
         if (current == AssistantStatus.LISTENING) {
             voiceEngine.stopListening()
@@ -255,14 +382,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startVoiceFromExternalTrigger() {
         if (_uiState.value.permissions.hasMicrophone) {
-            voiceEngine.startListening(wakeStandby = false)
+            toggleListening()
         } else {
             _uiState.update { it.copy(errorBanner = "Grant Microphone permission to speak to Jarvis.") }
         }
     }
 
     fun stopSpeaking() {
-        voiceEngine.stopSpeaking()
+        if (geminiLiveEngine.isRunning) {
+            geminiLiveEngine.stopSession(silent = false)
+        } else {
+            voiceEngine.stopSpeaking()
+        }
     }
 
     fun speakText(text: String) {
@@ -340,6 +471,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             val localPlan = LocalCommandParser.parseOrNull(input)
             if (localPlan != null) {
                 executePlannedAction(input, localPlan)
+                return@launch
+            }
+
+            if (geminiLiveEngine.isRunning) {
+                geminiLiveEngine.sendTextTurnToLive(input)
                 return@launch
             }
 
@@ -1034,11 +1170,89 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private fun activeTargetsList(): List<ScreenTargetNode> =
         if (_uiState.value.screenTargets.isNotEmpty()) _uiState.value.screenTargets else sandboxItems
 
+    private suspend fun executeLiveToolRequest(req: LiveToolRequest): String {
+        val hindi = _uiState.value.settings.language == VoiceLanguage.HINDI
+        val result: ActionResult = when (req.intent) {
+            "OPEN_APP" -> deviceController.openApp(req.target)
+            "FLASHLIGHT_ON" -> deviceController.toggleFlashlight(true)
+            "FLASHLIGHT_OFF" -> deviceController.toggleFlashlight(false)
+            "VOLUME_UP" -> deviceController.adjustMediaVolume(+15)
+            "VOLUME_DOWN" -> deviceController.adjustMediaVolume(-15)
+            "VOLUME_MUTE" -> deviceController.setMediaVolumePercent(0)
+            "VOLUME_SET" -> {
+                val pct = req.value.filter { it.isDigit() }.toIntOrNull() ?: 50
+                deviceController.setMediaVolumePercent(pct)
+            }
+            "BRIGHTNESS_SET" -> {
+                val pct = req.value.filter { it.isDigit() }.toIntOrNull() ?: 70
+                deviceController.setBrightnessPercent(pct) { normalized ->
+                    _uiState.update { it.copy(windowBrightnessOverride = normalized) }
+                }
+            }
+            "SYSTEM_STATS", "BATTERY_STATUS", "STORAGE_STATUS" -> {
+                ActionResult(true, deviceController.formatTelemetrySummary(hindi), "TELEMETRY")
+            }
+            "TIME_DATE" -> {
+                ActionResult(true, deviceController.currentTimeAndDateSummary(hindi), "CLOCK")
+            }
+            "SEARCH_WEB" -> deviceController.searchWeb(req.target)
+            "SEARCH_YOUTUBE" -> deviceController.searchYouTube(req.target)
+            "OPEN_SETTINGS" -> deviceController.openSystemSettings(req.target.ifBlank { "main" })
+            "SET_TIMER" -> {
+                val secs = req.value.filter { it.isDigit() }.toIntOrNull() ?: 60
+                deviceController.setTimer(secs, req.target)
+            }
+            "SET_ALARM" -> {
+                val parts = req.value.split(":")
+                val hour = parts.getOrNull(0)?.filter { it.isDigit() }?.toIntOrNull() ?: 7
+                val min = parts.getOrNull(1)?.filter { it.isDigit() }?.toIntOrNull() ?: 0
+                deviceController.setAlarm(hour, min, req.target)
+            }
+            "SHOW_NUMBERS" -> handleShowNumbers(hindi)
+            "HIDE_NUMBERS" -> handleHideNumbers(hindi)
+            "TAP_NUMBER" -> {
+                val num = req.target.filter { it.isDigit() }.toIntOrNull()
+                    ?: req.value.filter { it.isDigit() }.toIntOrNull()
+                    ?: -1
+                handleTapNumber(num, hindi, bypassSafety = false)
+                    ?: ActionResult(true, "Safety confirmation requested on screen for target #$num.", "SAFETY HOLD")
+            }
+            "TAP_TEXT" -> {
+                handleTapByText(req.target, hindi, bypassSafety = false)
+                    ?: ActionResult(true, "Safety confirmation requested on screen for ${req.target}.", "SAFETY HOLD")
+            }
+            "SCROLL_DOWN" -> handleScroll(ScrollDirection.DOWN, hindi)
+            "SCROLL_UP" -> handleScroll(ScrollDirection.UP, hindi)
+            "GO_BACK" -> handleGlobalNav(GlobalNavAction.BACK, "Went back.")
+            "GO_HOME" -> handleGlobalNav(GlobalNavAction.HOME, "Returned to Home screen.")
+            "RECENTS" -> handleGlobalNav(GlobalNavAction.RECENTS, "Opened Recent apps.")
+            "NOTIFICATIONS" -> handleGlobalNav(GlobalNavAction.NOTIFICATIONS, "Opened Notification shade.")
+            "SCREENSHOT" -> handleGlobalNav(GlobalNavAction.SCREENSHOT, "Captured screenshot.")
+            "READ_SCREEN" -> handleReadScreen()
+            else -> ActionResult(true, "Executed ${req.intent}", "LIVE TOOL")
+        }
+
+        refreshSystemState()
+        _uiState.update { it.copy(lastSpokenReply = result.message) }
+        dao.insertActionLog(
+            ActionLogEntity(
+                command = "LIVE: ${req.intent} ${req.target}".trim(),
+                actionType = req.intent,
+                status = if (result.success) "EXECUTED" else "FAILED"
+            )
+        )
+        return result.message
+    }
+
     private suspend fun publishJarvisReply(text: String, badge: String?, speak: Boolean) {
         _uiState.update {
             it.copy(
                 lastSpokenReply = text,
-                status = if (speak && it.settings.ttsEnabled) AssistantStatus.SPEAKING else AssistantStatus.IDLE
+                status = if (speak && it.settings.ttsEnabled && !geminiLiveEngine.isRunning) {
+                    AssistantStatus.SPEAKING
+                } else {
+                    it.status
+                }
             )
         }
         dao.insertMessage(
@@ -1048,7 +1262,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 actionBadge = badge
             )
         )
-        if (speak) {
+        if (speak && !geminiLiveEngine.isRunning) {
             voiceEngine.speak(text, _uiState.value.settings.ttsEnabled)
         }
     }
@@ -1068,11 +1282,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 actionBadge = "NOTICE"
             )
         )
-        // Also speak the notice aloud so the user always gets voice feedback!
-        voiceEngine.speak(message, _uiState.value.settings.ttsEnabled)
+        if (!geminiLiveEngine.isRunning) {
+            voiceEngine.speak(message, _uiState.value.settings.ttsEnabled)
+        }
     }
 
     override fun onCleared() {
+        geminiLiveEngine.stopSession(silent = true)
         voiceEngine.release()
         super.onCleared()
     }

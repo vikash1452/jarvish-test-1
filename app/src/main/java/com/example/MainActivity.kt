@@ -363,6 +363,20 @@ private fun JarvisTabContent(
         JarvisTab.CORE -> CoreHudScreen(
             state = state,
             onVoiceOrbClick = requestVoiceActivation,
+            onToggleGeminiLive = {
+                if (state.permissions.hasMicrophone) {
+                    viewModel.toggleGeminiLive()
+                } else {
+                    requestMicOnly()
+                }
+            },
+            onSingleCommandMic = {
+                if (state.permissions.hasMicrophone) {
+                    viewModel.toggleSingleCommandVoice()
+                } else {
+                    requestMicOnly()
+                }
+            },
             onSubmitCommand = { viewModel.submitCommand(it) },
             onCycleLanguage = {
                 val all = VoiceLanguage.entries
